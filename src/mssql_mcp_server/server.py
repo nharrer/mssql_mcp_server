@@ -245,12 +245,36 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         
         # Regular SELECT queries
         elif is_select_query(query):
-            columns = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchall()
-            result = [",".join(map(str, row)) for row in rows]
+            all_results = []
+            result_count = 0
+
+            # Loop through all result sets
+            while True:
+                rows = cursor.fetchall()
+                if rows and cursor.description:
+                    result_count += 1
+                    columns = [desc[0] for desc in cursor.description]
+                    result = [",".join(map(str, row)) for row in rows]
+
+                    # Add separator between result sets if multiple
+                    if result_count > 1:
+                        all_results.append("")
+                        all_results.append(f"=== Result Set {result_count} ===")
+
+                    all_results.append(",".join(columns))
+                    all_results.extend(result)
+
+                # Try to move to next result set
+                if not cursor.nextset():
+                    break
+
             cursor.close()
             conn.close()
-            return [TextContent(type="text", text="\n".join([",".join(columns)] + result))]
+
+            if all_results:
+                return [TextContent(type="text", text="\n".join(all_results))]
+            else:
+                return [TextContent(type="text", text="Query executed successfully. No results returned.")]
         
         # Non-SELECT queries
         else:
