@@ -101,30 +101,6 @@ def get_command():
     """Get the command to execute SQL queries."""
     return os.getenv("MSSQL_COMMAND", "execute_sql")
 
-def is_select_query(query: str) -> bool:
-    """
-    Check if a query is a SELECT statement, accounting for comments.
-    Handles both single-line (--) and multi-line (/* */) SQL comments.
-    """
-    # Remove multi-line comments /* ... */
-    query_cleaned = re.sub(r'/\*.*?\*/', '', query, flags=re.DOTALL)
-    
-    # Remove single-line comments -- ...
-    lines = query_cleaned.split('\n')
-    cleaned_lines = []
-    for line in lines:
-        # Find -- comment marker and remove everything after it
-        comment_pos = line.find('--')
-        if comment_pos != -1:
-            line = line[:comment_pos]
-        cleaned_lines.append(line)
-    
-    query_cleaned = '\n'.join(cleaned_lines)
-    
-    # Get the first non-empty word after stripping whitespace
-    first_word = query_cleaned.strip().split()[0] if query_cleaned.strip() else ""
-    return first_word.upper() == "SELECT"
-
 # Initialize server
 app = Server("mssql_mcp_server")
 
@@ -233,18 +209,21 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         conn = pymssql.connect(**config)
         cursor = conn.cursor()
         cursor.execute(query)
-        
-        # Special handling for table listing
-        if is_select_query(query) and "INFORMATION_SCHEMA.TABLES" in query.upper():
+
+        # Whether the statement produced a result set is determined by the driver
+        # (cursor.description), not by regexing the query text for "SELECT" - the
+        # latter misfires on write statements that merely reference a column or
+        # batch a trailing SELECT (e.g. SCOPE_IDENTITY()) after an INSERT.
+        if cursor.description and "INFORMATION_SCHEMA.TABLES" in query.upper():
             tables = cursor.fetchall()
             result = ["Tables_in_" + config["database"]]  # Header
             result.extend([table[0] for table in tables])
+            conn.commit()
             cursor.close()
             conn.close()
             return [TextContent(type="text", text="\n".join(result))]
-        
-        # Regular SELECT queries
-        elif is_select_query(query):
+
+        elif cursor.description:
             all_results = []
             result_count = 0
 
@@ -268,6 +247,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if not cursor.nextset():
                     break
 
+            # Commit even when the batch returned rows: a batch may combine a
+            # write with a trailing SELECT (e.g. "INSERT ...; SELECT SCOPE_IDENTITY()").
+            conn.commit()
             cursor.close()
             conn.close()
 
@@ -275,15 +257,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 return [TextContent(type="text", text="\n".join(all_results))]
             else:
                 return [TextContent(type="text", text="Query executed successfully. No results returned.")]
-        
-        # Non-SELECT queries
+
+        # No result set at all: pure DML/DDL.
         else:
             conn.commit()
             affected_rows = cursor.rowcount
             cursor.close()
             conn.close()
             return [TextContent(type="text", text=f"Query executed successfully. Rows affected: {affected_rows}")]
-                
+
     except Exception as e:
         logger.error(f"Error executing SQL '{query}': {e}")
         return [TextContent(type="text", text=f"Error executing query: {str(e)}")]
