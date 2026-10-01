@@ -204,7 +204,12 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     query = arguments.get("query")
     if not query:
         raise ValueError("Query is required")
-    
+
+    # Normalize line endings to CRLF. Tool arguments arrive with LF line breaks,
+    # and SQL Server stores the batch text verbatim as the definition of
+    # procedures, views, functions and triggers, which should use CRLF.
+    query = query.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+
     try:
         conn = pymssql.connect(**config)
         cursor = conn.cursor()
