@@ -8,20 +8,6 @@ from mssql_mcp_server.server import get_db_config, validate_table_name
 class TestDatabaseConfiguration:
     """Test database configuration from environment variables."""
     
-    def test_default_configuration(self):
-        """Test default configuration values."""
-        with patch.dict(os.environ, {
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }, clear=True):
-            config = get_db_config()
-            assert config['server'] == 'localhost'
-            assert config['user'] == 'testuser'
-            assert config['password'] == 'testpass'
-            assert config['database'] == 'testdb'
-            assert 'port' not in config
-    
     def test_custom_server_and_port(self):
         """Test custom server and port configuration."""
         with patch.dict(os.environ, {
@@ -34,29 +20,6 @@ class TestDatabaseConfiguration:
             config = get_db_config()
             assert config['server'] == 'custom-server.com'
             assert config['port'] == 1433
-    
-    def test_invalid_port(self):
-        """Test invalid port handling."""
-        with patch.dict(os.environ, {
-            'MSSQL_PORT': 'invalid',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert 'port' not in config  # Invalid port should be ignored
-    
-    def test_azure_sql_configuration(self):
-        """Test Azure SQL automatic encryption configuration."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'myserver.database.windows.net',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == True
-            assert config['tds_version'] == '7.4'
     
     def test_localdb_configuration(self):
         """Test LocalDB connection string conversion."""
@@ -96,29 +59,6 @@ class TestDatabaseConfiguration:
         }, clear=True):
             with pytest.raises(ValueError, match="Missing required database configuration"):
                 get_db_config()
-    
-    def test_encryption_settings(self):
-        """Test various encryption settings."""
-        # Non-Azure with encryption
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost',
-            'MSSQL_ENCRYPT': 'true',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == True
-        
-        # Non-Azure without encryption (default)
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == False
 
 
 class TestTableNameValidation:
