@@ -1,11 +1,11 @@
-import asyncio
 import logging
 import os
 import re
+from typing import Annotated
+
 import pymssql
-from mcp.server import Server
-from mcp.types import Resource, Tool, TextContent
-from pydantic import AnyUrl
+from mcp.server import MCPServer
+from pydantic import Field
 
 # Configure logging
 logging.basicConfig(
@@ -19,7 +19,7 @@ def validate_table_name(table_name: str) -> str:
     # Allow only alphanumeric, underscore, and dot (for schema.table)
     if not re.match(r'^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)?$', table_name):
         raise ValueError(f"Invalid table name: {table_name}")
-    
+
     # Split schema and table if present
     parts = table_name.split('.')
     if len(parts) == 2:
@@ -35,7 +35,7 @@ def get_db_config():
     server = os.getenv("MSSQL_SERVER", "localhost")
     logger.info(f"MSSQL_SERVER environment variable: {os.getenv('MSSQL_SERVER', 'NOT SET')}")
     logger.info(f"Using server: {server}")
-    
+
     # Handle LocalDB connections (Issue #6)
     # LocalDB format: (localdb)\instancename
     if server.startswith("(localdb)\\"):
@@ -44,14 +44,14 @@ def get_db_config():
         instance_name = server.replace("(localdb)\\", "")
         server = f".\\{instance_name}"
         logger.info(f"Detected LocalDB connection, converted to: {server}")
-    
+
     config = {
         "server": server,
         "user": os.getenv("MSSQL_USER"),
         "password": os.getenv("MSSQL_PASSWORD"),
         "database": os.getenv("MSSQL_DATABASE"),
         "port": os.getenv("MSSQL_PORT", "1433"),  # Default MSSQL port
-    }    
+    }
     # Port support (Issue #8)
     port = os.getenv("MSSQL_PORT")
     if port:
@@ -59,7 +59,7 @@ def get_db_config():
             config["port"] = int(port)
         except ValueError:
             logger.warning(f"Invalid MSSQL_PORT value: {port}. Using default port.")
-    
+
     # Encryption settings for Azure SQL (Issue #11)
     # Check if we're connecting to Azure SQL
     if config["server"] and ".database.windows.net" in config["server"]:
@@ -75,10 +75,10 @@ def get_db_config():
         if encrypt_str.lower() == "true":
             config["tds_version"] = "7.4"  # Keep existing TDS approach
             config["server"] += ";Encrypt=yes;TrustServerCertificate=yes"  # Add explicit setting
-            
+
     # Windows Authentication support (Issue #7)
     use_windows_auth = os.getenv("MSSQL_WINDOWS_AUTH", "false").lower() == "true"
-    
+
     if use_windows_auth:
         # For Windows authentication, user and password are not required
         if not config["database"]:
@@ -94,121 +94,31 @@ def get_db_config():
             logger.error("Missing required database configuration. Please check environment variables:")
             logger.error("MSSQL_USER, MSSQL_PASSWORD, and MSSQL_DATABASE are required")
             raise ValueError("Missing required database configuration")
-    
+
     return config
 
 def get_command():
     """Get the command to execute SQL queries."""
     return os.getenv("MSSQL_COMMAND", "execute_sql")
 
-# Initialize server
-app = Server("mssql_mcp_server")
+def normalize_line_endings(query: str) -> str:
+    """Normalize line endings to CRLF.
 
-@app.list_resources()
-async def list_resources() -> list[Resource]:
-    """List SQL Server tables as resources."""
-    config = get_db_config()
-    try:
-        conn = pymssql.connect(**config)
-        cursor = conn.cursor()
-        # Query to get user tables from the current database
-        cursor.execute("""
-            SELECT TABLE_NAME 
-            FROM INFORMATION_SCHEMA.TABLES 
-            WHERE TABLE_TYPE = 'BASE TABLE'
-        """)
-        tables = cursor.fetchall()
-        logger.info(f"Found tables: {tables}")
-        
-        resources = []
-        for table in tables:
-            resources.append(
-                Resource(
-                    uri=f"mssql://{table[0]}/data",
-                    name=f"Table: {table[0]}",
-                    mimeType="text/plain",
-                    description=f"Data in table: {table[0]}"
-                )
-            )
-        cursor.close()
-        conn.close()
-        return resources
-    except Exception as e:
-        logger.error(f"Failed to list resources: {str(e)}")
-        return []
+    Tool arguments arrive with LF line breaks, and SQL Server stores the batch
+    text verbatim as the definition of procedures, views, functions and
+    triggers, which should use CRLF.
+    """
+    return query.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
 
-@app.read_resource()
-async def read_resource(uri: AnyUrl) -> str:
-    """Read table contents."""
-    config = get_db_config()
-    uri_str = str(uri)
-    logger.info(f"Reading resource: {uri_str}")
-    
-    if not uri_str.startswith("mssql://"):
-        raise ValueError(f"Invalid URI scheme: {uri_str}")
-        
-    parts = uri_str[8:].split('/')
-    table = parts[0]
-    
-    try:
-        # Validate table name to prevent SQL injection
-        safe_table = validate_table_name(table)
-        
-        conn = pymssql.connect(**config)
-        cursor = conn.cursor()
-        # Use TOP 100 for MSSQL (equivalent to LIMIT in MySQL)
-        cursor.execute(f"SELECT TOP 100 * FROM {safe_table}")
-        columns = [desc[0] for desc in cursor.description]
-        rows = cursor.fetchall()
-        result = [",".join(map(str, row)) for row in rows]
-        cursor.close()
-        conn.close()
-        return "\n".join([",".join(columns)] + result)
-                
-    except Exception as e:
-        logger.error(f"Database error reading resource {uri}: {str(e)}")
-        raise RuntimeError(f"Database error: {str(e)}")
-
-@app.list_tools()
-async def list_tools() -> list[Tool]:
-    """List available SQL Server tools."""
-    command = get_command()
-    logger.info("Listing tools...")
-    return [
-        Tool(
-            name=command,
-            description="Execute an SQL query on the SQL Server",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "The SQL query to execute"
-                    }
-                },
-                "required": ["query"]
-            }
-        )
-    ]
-
-@app.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    """Execute SQL commands."""
-    config = get_db_config()
-    command = get_command()
-    logger.info(f"Calling tool: {name} with arguments: {arguments}")
-    
-    if name != command:
-        raise ValueError(f"Unknown tool: {name}")
-    
-    query = arguments.get("query")
+def execute_sql(
+    query: Annotated[str, Field(description="The SQL query to execute")],
+) -> str:
+    """Execute an SQL query on the SQL Server"""
     if not query:
         raise ValueError("Query is required")
 
-    # Normalize line endings to CRLF. Tool arguments arrive with LF line breaks,
-    # and SQL Server stores the batch text verbatim as the definition of
-    # procedures, views, functions and triggers, which should use CRLF.
-    query = query.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    config = get_db_config()
+    query = normalize_line_endings(query)
 
     try:
         conn = pymssql.connect(**config)
@@ -226,7 +136,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             conn.commit()
             cursor.close()
             conn.close()
-            return [TextContent(type="text", text="\n".join(result))]
+            return "\n".join(result)
 
         elif cursor.description:
             all_results = []
@@ -259,9 +169,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             conn.close()
 
             if all_results:
-                return [TextContent(type="text", text="\n".join(all_results))]
+                return "\n".join(all_results)
             else:
-                return [TextContent(type="text", text="Query executed successfully. No results returned.")]
+                return "Query executed successfully. No results returned."
 
         # No result set at all: pure DML/DDL.
         else:
@@ -269,16 +179,53 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             affected_rows = cursor.rowcount
             cursor.close()
             conn.close()
-            return [TextContent(type="text", text=f"Query executed successfully. Rows affected: {affected_rows}")]
+            return f"Query executed successfully. Rows affected: {affected_rows}"
 
     except Exception as e:
         logger.error(f"Error executing SQL '{query}': {e}")
-        return [TextContent(type="text", text=f"Error executing query: {str(e)}")]
+        return f"Error executing query: {str(e)}"
+
+def read_table(table: str) -> str:
+    """Read the first 100 rows of a table."""
+    config = get_db_config()
+    logger.info(f"Reading table resource: {table}")
+
+    try:
+        # Validate table name to prevent SQL injection
+        safe_table = validate_table_name(table)
+
+        conn = pymssql.connect(**config)
+        cursor = conn.cursor()
+        # Use TOP 100 for MSSQL (equivalent to LIMIT in MySQL)
+        cursor.execute(f"SELECT TOP 100 * FROM {safe_table}")
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+        result = [",".join(map(str, row)) for row in rows]
+        cursor.close()
+        conn.close()
+        return "\n".join([",".join(columns)] + result)
+
+    except Exception as e:
+        logger.error(f"Database error reading table {table}: {str(e)}")
+        raise RuntimeError(f"Database error: {str(e)}")
+
+# Initialize server (mcp>=2: high-level MCPServer, successor of FastMCP)
+app = MCPServer("mssql_mcp_server")
+
+# The tool name stays configurable via MSSQL_COMMAND so that several instances
+# (e.g. dev/prod) can be told apart by the client.
+app.add_tool(execute_sql, name=get_command(), structured_output=False)
+
+# Tables are exposed as a resource template; the table name is part of the URI.
+app.resource(
+    "mssql://{table}/data",
+    name="table_data",
+    description="First 100 rows of a table",
+    mime_type="text/plain",
+)(read_table)
 
 async def main():
     """Main entry point to run the MCP server."""
-    from mcp.server.stdio import stdio_server
-    
     logger.info("Starting MSSQL MCP server...")
     config = get_db_config()
     # Log connection info without exposing sensitive data
@@ -287,17 +234,13 @@ async def main():
         server_info += f":{config['port']}"
     user_info = config.get('user', 'Windows Auth')
     logger.info(f"Database config: {server_info}/{config['database']} as {user_info}")
-    
-    async with stdio_server() as (read_stream, write_stream):
-        try:
-            await app.run(
-                read_stream,
-                write_stream,
-                app.create_initialization_options()
-            )
-        except Exception as e:
-            logger.error(f"Server error: {str(e)}", exc_info=True)
-            raise
+
+    try:
+        await app.run_stdio_async()
+    except Exception as e:
+        logger.error(f"Server error: {str(e)}", exc_info=True)
+        raise
 
 if __name__ == "__main__":
+    import asyncio
     asyncio.run(main())
